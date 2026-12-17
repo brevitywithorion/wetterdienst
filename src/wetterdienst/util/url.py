@@ -168,10 +168,16 @@ class ConnectionString:
                 return
             parsed = urlparse(url)
             self._name = parsed.scheme
-            # the path is a URI path, percent-decoded as a `file://` one is
-            self._path = unquote(parsed.path or parsed.netloc)
+            # the path is a URI path, percent-decoded as a `file://` one is;
+            # keep netloc + path together so two-slash `duckdb://file.duckdb` and
+            # `duckdb://dir/file.duckdb` resolve to that relative path instead of dropping it
+            raw_path = (parsed.netloc + parsed.path) if parsed.netloc else parsed.path
+            self._path = unquote(raw_path)
             _refuse_nul(self._path)
-            self._database = self._path[1:] if parsed.path.startswith("/") else None
+            if parsed.netloc:
+                self._database = self._path or None
+            else:
+                self._database = self._path[1:] if parsed.path.startswith("/") else None
             self._query = parsed.query
             return
         match = _URL_PATTERN.match(url)

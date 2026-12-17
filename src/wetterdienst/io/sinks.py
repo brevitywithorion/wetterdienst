@@ -55,7 +55,7 @@ IF_EXISTS: tuple[str, ...] = get_args(IfExists)
 FileWriter = Callable[..., None]
 
 #: writes the result to the target: the result, the target as written, its reading and `if_exists`
-Sink = Callable[["ExportMixin", str, ConnectionString, IfExists], None]
+Sink = Callable[["ExportMixin", str, ConnectionString, IfExists], bool]
 
 
 def _array_group(df: pl.DataFrame) -> str:
@@ -354,7 +354,7 @@ def _write_file(
     *,
     with_metadata: bool = False,
     writers: Mapping[str, FileWriter] = FILE_WRITERS,
-) -> None:
+) -> bool:
     """Write the frame to the file a `file://` target names, by its extension.
 
     `writers` are the file types of the result: those of `FILE_WRITERS` for a frame, those of `ALERT_FILE_FORMATS`
@@ -383,10 +383,11 @@ def _write_file(
             raise ExportRefusedError(msg)
         if if_exists == "skip":
             log.info(f"File '{filepath}' exists, skipping write due to if_exists='skip'.")
-            return
+            return False
 
     extension, writer = _find_writer(target, filepath, writers)
     _write_with_metadata(writer, extension, result, filepath, with_metadata=with_metadata)
+    return True
 
 
 def _find_writer(target: str, filepath: str, writers: Mapping[str, FileWriter]) -> tuple[str, FileWriter]:
@@ -454,7 +455,11 @@ def _duckdb_connection(duckdb: ModuleType, database: str) -> Iterator[DuckDBPyCo
             connection.close()
 
 
-def _write_duckdb(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> None:  # noqa: ARG001
+def _quote_duckdb_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _write_duckdb(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> bool:  # noqa: ARG001
     """Write the frame to a DuckDB database."""
     database = connspec.database
     tablename = connspec.table
@@ -487,19 +492,21 @@ def _write_duckdb(result: ExportMixin, target: str, connspec: ConnectionString, 
     # a later append of values into it fails; as text it takes any value later, as the INTEGER of DuckDB 1.x did
     df = df.with_columns(pl.col(name).cast(pl.String) for name, dtype in df.schema.items() if dtype == pl.Null)
 
+    quoted_table = _quote_duckdb_ident(tablename)
     with _duckdb_connection(duckdb, database) as connection:
         connection.register("origin", df)
         if if_exists == "replace":
-            connection.execute(f"DROP TABLE IF EXISTS {tablename};")
-            connection.execute(f"CREATE TABLE {tablename} AS SELECT * FROM origin;")  # noqa: S608
+            connection.execute(f"DROP TABLE IF EXISTS {quoted_table};")
+            connection.execute(f"CREATE TABLE {quoted_table} AS SELECT * FROM origin;")  # noqa: S608
         elif if_exists == "append":
             # read to its end (`fetchall`): DuckDB 2 runs no other query on the connection before
             rows = connection.execute(
-                f"SELECT COUNT(*) FROM information_schema.tables WHERE table_name='{tablename}';",  # noqa: S608
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?;",
+                [tablename],
             ).fetchall()
             exists = bool(rows) and rows[0][0] > 0
             if not exists:
-                connection.execute(f"CREATE TABLE {tablename} AS SELECT * FROM origin;")  # noqa: S608
+                connection.execute(f"CREATE TABLE {quoted_table} AS SELECT * FROM origin;")  # noqa: S608
             else:
                 # `BY NAME`, because a plain `INSERT ... SELECT *` matches by position: two runs
                 # whose frames carry the same number of columns under different names were
@@ -509,11 +516,11 @@ def _write_duckdb(result: ExportMixin, target: str, connspec: ConnectionString, 
                 # by name refuses that with `Binder Error: Table "weather" does not have a
                 # column with name "precipitation_amount"`, and still accepts a frame whose
                 # columns are a subset, filling the rest with nulls
-                connection.execute(f"INSERT INTO {tablename} BY NAME SELECT * FROM origin;")  # noqa: S608
+                connection.execute(f"INSERT INTO {quoted_table} BY NAME SELECT * FROM origin;")  # noqa: S608
         elif if_exists == "fail":
             # Will fail if table exists
             try:
-                connection.execute(f"CREATE TABLE {tablename} AS SELECT * FROM origin;")  # noqa: S608
+                connection.execute(f"CREATE TABLE {quoted_table} AS SELECT * FROM origin;")  # noqa: S608
             except duckdb.CatalogException as e:
                 msg = f"Table '{tablename}' already exists in the database, aborting write due to if_exists='fail'."
                 raise ExportRefusedError(msg) from e
@@ -521,17 +528,20 @@ def _write_duckdb(result: ExportMixin, target: str, connspec: ConnectionString, 
             # Only create if not exists, skip if exists
             # read to its end (`fetchall`): DuckDB 2 runs no other query on the connection before
             rows = connection.execute(
-                f"SELECT COUNT(*) FROM information_schema.tables WHERE table_name='{tablename}';"  # noqa: S608
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?;",
+                [tablename],
             ).fetchall()
             exists = bool(rows) and rows[0][0] > 0
             if not exists:
-                connection.execute(f"CREATE TABLE {tablename} AS SELECT * FROM origin;")  # noqa: S608
+                connection.execute(f"CREATE TABLE {quoted_table} AS SELECT * FROM origin;")  # noqa: S608
             else:
                 log.info(f"Table {tablename} exists, skipping write due to if_exists='skip'.")
+                return False
     log.info("Writing to DuckDB finished")
+    return True
 
 
-def _write_influxdb(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> None:  # noqa: ARG001, C901
+def _write_influxdb(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> bool:  # noqa: ARG001, C901
     """Write the frame to InfluxDB, of the version the protocol names."""
     protocol = connspec.protocol
     database = connspec.database
@@ -792,9 +802,10 @@ def _write_influxdb(result: ExportMixin, target: str, connspec: ConnectionString
         client_v3.write(record=points)
 
     log.info("Writing to InfluxDB finished")
+    return True
 
 
-def _write_cratedb(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> None:
+def _write_cratedb(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> bool:
     """Write the frame to CrateDB."""
     database = connspec.database
     tablename = connspec.table
@@ -856,7 +867,7 @@ def _write_cratedb(result: ExportMixin, target: str, connspec: ConnectionString,
         if insp.has_table(tablename, schema=database):
             if if_exists == "skip":
                 log.info(f"Table {tablename} exists, skipping write due to if_exists='skip'.")
-                return
+                return False
             # asked ourselves rather than letting pandas raise its own `ValueError`, so that
             # a refusal is one class wherever it comes from
             msg = f"Table '{tablename}' already exists in the database, aborting write due to if_exists='fail'."
@@ -870,9 +881,10 @@ def _write_cratedb(result: ExportMixin, target: str, connspec: ConnectionString,
         chunksize=5000,
     )
     log.info("Writing to CrateDB finished")
+    return True
 
 
-def _write_sqlalchemy(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> None:  # noqa: C901
+def _write_sqlalchemy(result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists) -> bool:  # noqa: C901
     """Write the frame to any database SQLAlchemy has a dialect for."""
     tablename = connspec.table
     """
@@ -958,7 +970,7 @@ def _write_sqlalchemy(result: ExportMixin, target: str, connspec: ConnectionStri
         if if_exists in ("skip", "fail") and sqlalchemy.inspect(engine).has_table(tablename):
             if if_exists == "skip":
                 log.info(f"Table {tablename} exists, skipping write due to if_exists='skip'.")
-                return
+                return False
             # asked ourselves rather than letting pandas raise its own `ValueError`, so that
             # a refusal is one class wherever it comes from
             msg = f"Table '{tablename}' already exists in the database, aborting write due to if_exists='fail'."
@@ -1008,6 +1020,7 @@ def _write_sqlalchemy(result: ExportMixin, target: str, connspec: ConnectionStri
     finally:
         engine.dispose()
     log.info("Writing to SQL database finished")
+    return True
 
 
 #: the sinks, by the scheme of the target: `file://`, `duckdb://` and `crate://` as written, and every variant of
@@ -1038,8 +1051,11 @@ def refuse_unknown_if_exists(if_exists: str) -> None:
 
 def write_to_target(
     result: ExportMixin, target: str, connspec: ConnectionString, if_exists: IfExists, *, with_metadata: bool = False
-) -> None:
+) -> bool:
     """Hand the result to the sink that writes the target.
+
+    Returns:
+        True when data was written, False when skipped because the target already exists under `if_exists='skip'`.
 
     Raises:
         ExportRefusedError: `if_exists` is none of the four words, or `with_metadata` for a target that is not a file:
@@ -1049,11 +1065,10 @@ def write_to_target(
     refuse_unknown_if_exists(if_exists)
     sink = find_sink(target, connspec.protocol)
     if sink is _write_file:
-        _write_file(result, target, connspec, if_exists, with_metadata=with_metadata)
-        return
+        return _write_file(result, target, connspec, if_exists, with_metadata=with_metadata)
     if with_metadata:
         refuse_metadata_without_file(target, connspec)
-    sink(result, target, connspec, if_exists)
+    return sink(result, target, connspec, if_exists)
 
 
 def _write_alerts(result: DwdWeatherAlertResult, filepath: str, fmt: str, *, pretty: bool) -> None:

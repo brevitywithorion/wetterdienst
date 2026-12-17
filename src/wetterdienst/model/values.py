@@ -1855,13 +1855,16 @@ class TimeseriesValues(ABC, Generic[_UnitT]):
 
         """
         # the sinks import the results, which import this module
-        from wetterdienst.io.sinks import refuse_unknown_if_exists  # noqa: PLC0415
+        from wetterdienst.io.sinks import refuse_unknown_if_exists, write_to_target  # noqa: PLC0415
+        from wetterdienst.util.url import ConnectionString  # noqa: PLC0415
 
         refuse_unknown_if_exists(if_exists)
+        connspec = ConnectionString(target)
         tqdm_out = TqdmToLogger(log, level=logging.INFO)
         redacted = redact_password(target)
         for i, result in tqdm(enumerate(self.query()), total=len(self.sr.station_id), file=tqdm_out):
-            result.to_target(target, if_exists=if_exists if i == 0 else "append")
+            if not write_to_target(result, target, connspec, if_exists if i == 0 else "append"):
+                return
             log.info(f"Exported data for station {result.df.get_column('station_id').unique()[0]} to {redacted}.")
 
     @staticmethod

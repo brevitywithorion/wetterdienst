@@ -349,3 +349,15 @@ def test_connectionstring_duckdb_path_round_trips_path_as_uri(tmp_path: Path) ->
     filepath = tmp_path.joinpath("my data", "100% #1.duckdb")
     target = "duckdb:///" + quote(filepath.as_posix())
     assert Path(ConnectionString(target).database) == filepath
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        pytest.param("duckdb://weather.duckdb?table=w", "weather.duckdb", id="two-slashes-file"),
+        pytest.param("duckdb://dir/file.duckdb?table=w", "dir/file.duckdb", id="two-slashes-dir-and-file"),
+    ],
+)
+def test_connectionstring_duckdb_two_slashes_keeps_relative_path(target: str, expected: str) -> None:
+    """Two-slash `duckdb://` targets keep netloc and path as the relative file path instead of falling back to `dwd`."""
+    assert ConnectionString(target).database == expected

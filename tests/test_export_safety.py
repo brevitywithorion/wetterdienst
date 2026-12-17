@@ -232,3 +232,65 @@ def test_a_file_is_refused_an_unknown_if_exists_where_it_is_written(tmp_path: Pa
         _write_file(_result(), target, ConnectionString(target), "bogus")  # ty: ignore[invalid-argument-type]
 
     assert filename.read_text() == "kept"
+
+
+@pytest.mark.parametrize("table", ["my-table", "select", "we ather", "1abc", 'a"b', "a; DROP TABLE x"])
+def test_duckdb_sink_quotes_special_table_names(tmp_path: Path, table: str) -> None:
+    """The DuckDB sink quotes table identifiers and parameterizes information_schema lookups (GH-4856)."""
+    from urllib.parse import quote  # noqa: PLC0415
+
+    duckdb = pytest.importorskip("duckdb")
+    db_path = tmp_path / "quoted.duckdb"
+    target = f"duckdb:///{db_path}?table={quote(table, safe='')}"
+
+    _result().to_target(target, if_exists="replace")
+    _result().to_target(target, if_exists="append")
+    _result().to_target(target, if_exists="skip")
+    with pytest.raises(ExportRefusedError):
+        _result().to_target(target, if_exists="fail")
+
+    quoted = '"' + table.replace('"', '""') + '"'
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone() == (2 * _result().df.height,)  # noqa: S608
+
+
+def test_timeseries_values_to_target_skip_does_not_append_later_stations(tmp_path: Path) -> None:
+    """`TimeseriesValues.to_target` with `skip` stops when the target exists instead of appending later stations."""
+    from unittest import mock  # noqa: PLC0415
+
+    import polars as pl  # noqa: PLC0415
+
+    from wetterdienst.io.export import ExportMixin  # noqa: PLC0415
+    from wetterdienst.model.values import TimeseriesValues  # noqa: PLC0415
+
+    duckdb = pytest.importorskip("duckdb")
+
+    class _StationResult(ExportMixin):
+        def __init__(self, station_id: str) -> None:
+            object.__setattr__(self, "df", pl.DataFrame({"station_id": [station_id], "value": [1.0]}))
+
+    db_path = tmp_path / "multi.duckdb"
+    target = f"duckdb:///{db_path}?table=weather"
+    _StationResult("OLD").to_target(target, if_exists="replace")
+
+    def _make_values() -> mock.MagicMock:
+        values = mock.MagicMock()
+        values.sr.station_id = ["a", "b", "c"]
+        values.query.return_value = iter([_StationResult("a"), _StationResult("b"), _StationResult("c")])
+        return values
+
+    # skip: leaves OLD untouched and does not append b or c
+    TimeseriesValues.to_target(_make_values(), target, if_exists="skip")
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute("SELECT station_id FROM weather").fetchall() == [("OLD",)]
+
+    # fail: raises ExportRefusedError and leaves OLD untouched
+    with pytest.raises(ExportRefusedError):
+        TimeseriesValues.to_target(_make_values(), target, if_exists="fail")
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute("SELECT station_id FROM weather").fetchall() == [("OLD",)]
+
+    # replace: replaces OLD with a, then appends b and c
+    TimeseriesValues.to_target(_make_values(), target, if_exists="replace")
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute("SELECT station_id FROM weather ORDER BY station_id").fetchall() == [("a",), ("b",), ("c",)]
